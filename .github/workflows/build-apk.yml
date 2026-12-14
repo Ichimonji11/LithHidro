@@ -1,0 +1,113 @@
+name: Build APK dari ZIP (HidroDAS SNI 2415)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Ekstrak ZIP & Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Ekstrak File ZIP & Cari Root Proyek
+        id: extract
+        run: |
+          mkdir -p build_src
+          ZIP_FILE=$(find . -maxdepth 2 -type f -name "*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Ditemukan ZIP: $ZIP_FILE — sedang mengekstrak..."
+            unzip -oq "$ZIP_FILE" -d build_src
+          else
+            echo "File .zip tidak ditemukan, memeriksa file langsung di repository..."
+          fi
+
+          if [ -f "build_src/package.json" ]; then
+            echo "project_dir=build_src" >> "$GITHUB_OUTPUT"
+          elif [ -f "package.json" ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          else
+            FOUND=$(find . -maxdepth 4 -name "package.json" | head -n 1)
+            if [ -z "$FOUND" ]; then
+              echo "ERROR: package.json tidak ditemukan di dalam ZIP maupun repository!"
+              exit 1
+            fi
+            DIR=$(dirname "$FOUND")
+            echo "project_dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "Root proyek ditemukan di: $DIR"
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle (Mencegah HTTP 429)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-cap6-${{ hashFiles('**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-cap6-
+
+      - name: Install Dependensi & Sinkronisasi Capacitor Android
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        run: |
+          npm install --no-audit --no-fund
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Atur Izin Jaringan & Lokasi AndroidManifest
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+              sed -i 's/<application /<application android:usesCleartextTraffic="true" /g' "$MANIFEST"
+            fi
+            if ! grep -q "ACCESS_FINE_LOCATION" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />|g' "$MANIFEST"
+            fi
+          fi
+
+      - name: Build Debug APK (dengan Retry Otomatis)
+        working-directory: ${{ steps.extract.outputs.project_dir }}/android
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2048m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
+        run: |
+          chmod +x gradlew
+          for attempt in 1 2 3; do
+            echo "=== Percobaan Build Gradle ke-$attempt ==="
+            if ./gradlew assembleDebug --no-daemon --stacktrace; then
+              echo "Build APK Berhasil!"
+              exit 0
+            fi
+            echo "Percobaan $attempt gagal (kemungkinan limit sementara server Gradle). Menunggu 25 detik..."
+            sleep 25
+          done
+          exit 1
+
+      - name: Upload Hasil APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HidroDAS-SNI2415-Debug-APK
+          path: ${{ steps.extract.outputs.project_dir }}/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
